@@ -98,9 +98,14 @@ function load(){
   try { const r = localStorage.getItem(KEY); if (r) return Object.assign(defState(), JSON.parse(r)); } catch (e) {}
   return defState();
 }
-function save(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+/* save(): touch=true marks real progress (used to decide which phone is newer when merging) */
+function save(touch){
+  if (touch !== false){ S.progAt = Date.now(); schedSync(); }
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+}
 let S = load();
 let CUR = null;
+let ON_HOME = false;
 const A = {};
 
 function startOfDay(){
@@ -110,8 +115,81 @@ function startOfDay(){
     S.lastActive = t;
   }
   if (S.fails.date !== t) S.fails = {date: t, c: {}};
-  save();
+  save(false);
 }
+
+/* ============ MERGE (same progress on every phone) ============ */
+function totalAttempts(st){ let n = 0; for (const k in (st.facts || {})) n += st.facts[k].a || 0; return n; }
+function isNewer(a, b){
+  const pa = a.progAt || 0, pb = b.progAt || 0;
+  if (pa !== pb) return pa > pb;
+  return totalAttempts(a) > totalAttempts(b);
+}
+function lastOnTable(st, t){
+  let x = 0; for (let m = 2; m <= 9; m++){ const f = (st.facts || {})[fk(t, m)]; if (f && f.last > x) x = f.last; } return x;
+}
+/* Merges remote progress into S in place. Returns true if anything changed. */
+function mergeRemote(R){
+  if (!R || !R.learned) return false;
+  const before = JSON.stringify(exportState());
+  const L = S, remoteNewer = isNewer(R, L);
+  // tables learned: a part learned on any phone counts as learned
+  const learned = {};
+  const tks = new Set([...Object.keys(L.learned || {}), ...Object.keys(R.learned || {})]);
+  for (const t of tks){
+    const a = (L.learned || {})[t] || {}, b = (R.learned || {})[t] || {};
+    learned[t] = {p1: !!(a.p1 || b.p1), p2: !!(a.p2 || b.p2), whole: !!(a.whole || b.whole)};
+  }
+  // each fact: keep the record with more attempts (tie: the more recent one)
+  const facts = Object.assign({}, L.facts);
+  for (const k in (R.facts || {})){
+    const a = facts[k], b = R.facts[k];
+    if (!a || (b.a || 0) > (a.a || 0) || ((b.a || 0) === (a.a || 0) && (b.last || 0) > (a.last || 0))) facts[k] = b;
+  }
+  // recent-answers history per table: from the phone that used that table last
+  const tableHist = Object.assign({}, L.tableHist);
+  for (const t in (R.tableHist || {})) if (!tableHist[t] || lastOnTable(R, t) > lastOnTable(L, t)) tableHist[t] = R.tableHist[t];
+  // daily totals: per day, the bigger record
+  const days = Object.assign({}, L.days);
+  for (const d in (R.days || {})) if (!days[d] || (R.days[d].a || 0) > (days[d].a || 0)) days[d] = R.days[d];
+  // tests: everything from both phones, no duplicates
+  const seen = new Set(); const sessions = [];
+  for (const s of [...(L.sessions || []), ...(R.sessions || [])]) if (!seen.has(s.id)){ seen.add(s.id); sessions.push(s); }
+  sessions.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+  // apply
+  L.learned = learned; L.facts = facts; L.tableHist = tableHist; L.days = days; L.sessions = sessions.slice(-200);
+  L.streakDays = Array.from(new Set([...(L.streakDays || []), ...(R.streakDays || [])])).sort();
+  L.current = Math.max(L.current || 13, R.current || 13);
+  if (R.lastActive && R.lastActive > L.lastActive) L.lastActive = R.lastActive;
+  if (remoteNewer){
+    L.name = R.name || L.name; L.title = R.title || L.title;
+    L.pendingTest = !!R.pendingTest; L.easyNext = !!R.easyNext;
+    if (R.fails) L.fails = R.fails;
+    if (!CUR) L.flow = R.flow || null;   // never swap the step she is answering right now
+    L.progAt = R.progAt || L.progAt;
+  }
+  // drop a step that is already finished on the other phone
+  const f = L.flow;
+  if (f && f.kind === 'learn' && !f.relearn && learned[f.table] && learned[f.table][f.part] && !CUR) L.flow = null;
+  if (f && f.kind === 'choice' && learned[f.table] && learned[f.table].p2 && !CUR) L.flow = null;
+  const changed = JSON.stringify(exportState()) !== before;
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  return changed;
+}
+async function pull(){
+  const u = sheetUrl(); if (!u || navigator.onLine === false) return false;
+  const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(u + (u.includes('?') ? '&' : '?') + 'action=state', {signal: ctl.signal});
+    const st = await r.json();
+    clearTimeout(tm);
+    const changed = mergeRemote(st);
+    if (changed && ON_HOME && !CUR) home();
+    return true;
+  } catch (e){ clearTimeout(tm); return false; }
+}
+let syncTimer = null;
+function schedSync(){ clearTimeout(syncTimer); syncTimer = setTimeout(sync, 15000); }
 function fails(){ if (S.fails.date !== today()) S.fails = {date: today(), c: {}}; return S.fails.c; }
 
 /* ============ FACTS & SELECTION ============ */
@@ -205,6 +283,7 @@ function needRelearn(){
 
 /* ============ VIEW ============ */
 function view(html, keep){
+  ON_HOME = false;
   if (!keep){ if (CUR && CUR.tm) clearInterval(CUR.tm); CUR = null; }
   $('app').innerHTML = html;
   window.scrollTo(0, 0);
@@ -263,6 +342,7 @@ function home(){
   h += `<button class="btn grey" onclick="A.go('progress')">My progress</button>`;
   if (S.qA.length || S.qS.length) h += `<div class="muted" style="text-align:center">${S.sheetUrl || CFG.SHEET_URL ? 'Waiting to sync: ' + S.qA.length : 'Sheet not connected yet'}</div>`;
   view(h);
+  ON_HOME = true;
 }
 A.go = function(s){ ({home, progress, settings, optcfg, relearnPick})[s](); };
 A.resume = function(){
@@ -575,7 +655,7 @@ function settings(){
     <button class="btn" onclick="A.saveSettings()">Save</button>
     <div class="muted">Not yet sent to the Sheet: ${S.qA.length} answers, ${S.qS.length} tests</div>
     <button class="btn alt" onclick="A.syncNow()">Send to Sheet now</button>
-    <button class="btn alt" onclick="A.restore()">Restore progress from Sheet</button>
+    <button class="btn alt" onclick="A.restore()">Get latest progress from Sheet</button>
     <div id="smsg" class="muted"></div>
     <button class="btn grey" onclick="A.reset()">Start again from zero</button>`);
 }
@@ -586,45 +666,50 @@ A.saveSettings = function(){
 A.syncNow = async function(){ $('smsg').textContent = 'Sending...'; await sync(); $('smsg').textContent = S.qA.length ? 'Could not send. Check the link and internet.' : 'Sent.'; };
 A.reset = function(){ if (confirm('Delete all progress on this phone and start again?') && confirm('Really? This cannot be undone.')){ S = defState(); save(); home(); } };
 A.restore = async function(){
-  const u = sheetUrl(); if (!u) { $('smsg').textContent = 'Add the Sheet link first.'; return; }
-  try {
-    const r = await fetch(u + (u.includes('?') ? '&' : '?') + 'action=state');
-    const st = await r.json();
-    if (!st || !st.learned){ $('smsg').textContent = 'No saved progress found in the Sheet.'; return; }
-    if (confirm('Replace progress on this phone with the saved progress from the Sheet?')){
-      S = Object.assign(defState(), st, {qA: [], qS: [], flow: null, sheetUrl: u}); save(); home();
-    }
-  } catch (e){ $('smsg').textContent = 'Could not reach the Sheet.'; }
+  if (!sheetUrl()) { $('smsg').textContent = 'Add the Sheet link first.'; return; }
+  $('smsg').textContent = 'Getting...';
+  await sync();
+  $('smsg').textContent = lastPullOk ? 'Done. This phone now has the latest progress.' : 'Could not reach the Sheet.';
 };
 function exportState(){
   const c = JSON.parse(JSON.stringify(S));
-  delete c.qA; delete c.qS; delete c.flow;
+  delete c.qA; delete c.qS; delete c.sheetUrl;
   c.sessions = c.sessions.slice(-60);
   const keys = Object.keys(c.days).sort().slice(-120); const nd = {}; keys.forEach(k => nd[k] = c.days[k]); c.days = nd;
   return c;
 }
-let syncing = false;
+/* sync: first merge the Sheet's progress into this phone, then send answers and the merged progress back.
+   If the Sheet could not be read, answers are still sent but progress is not, so an old phone never overwrites newer progress. */
+let syncing = false, lastPullOk = false;
 async function sync(){
   const u = sheetUrl(); if (!u || syncing || (navigator.onLine === false)) return;
-  syncing = true;
+  syncing = true; clearTimeout(syncTimer);
   try {
+    lastPullOk = await pull();
+    const post = body => fetch(u, {method: 'POST', mode: 'no-cors', headers: {'Content-Type': 'text/plain;charset=utf-8'}, body: JSON.stringify(body)});
     while (S.qA.length || S.qS.length){
       const a = S.qA.slice(0, 200), s = S.qS.slice(0, 50);
-      await fetch(u, {method: 'POST', mode: 'no-cors', headers: {'Content-Type': 'text/plain;charset=utf-8'},
-        body: JSON.stringify({answers: a, sessions: s, state: exportState()})});
-      S.qA.splice(0, a.length); S.qS.splice(0, s.length); save();
+      const body = {answers: a, sessions: s}; if (lastPullOk) body.state = exportState();
+      await post(body);
+      S.qA.splice(0, a.length); S.qS.splice(0, s.length); save(false);
     }
-    if (!S.qA.length && !S.qS.length) await fetch(u, {method: 'POST', mode: 'no-cors', headers: {'Content-Type': 'text/plain;charset=utf-8'},
-        body: JSON.stringify({state: exportState()})});
+    if (lastPullOk) await post({state: exportState()});
   } catch (e) {}
   syncing = false;
 }
 window.addEventListener('online', sync);
+document.addEventListener('visibilitychange', () => { sync(); });
 
 /* ============ START ============ */
 document.title = S.title;
-home();
-sync();
+(async function start(){
+  if (sheetUrl() && navigator.onLine !== false){
+    view(`<h1>${esc(S.title)}</h1><div class="muted">Getting your latest progress...</div>`);
+    await Promise.race([sync(), new Promise(r => setTimeout(r, 10000))]);
+  }
+  document.title = S.title;
+  if (!CUR) home();
+})();
 </script>
 </body>
 </html>
