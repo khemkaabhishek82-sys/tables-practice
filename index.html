@@ -68,7 +68,7 @@ const CFG = {
   RELEARN_MIN: 10,        // ... and at least this many answers
   FAST_MS: 8000,          // "fast" answer for tables up to 12
   FAST_MS_BIG: 10000,     // "fast" answer for tables above 12
-  MAXFAIL: 3              // failures of the same step in a day before pausing until tomorrow
+  MAXFAIL: 3              // no longer used: mistakes never pause learning
 };
 const KEY = 'tablesApp.v1';
 
@@ -115,6 +115,7 @@ function startOfDay(){
     S.lastActive = t;
   }
   if (S.fails.date !== t) S.fails = {date: t, c: {}};
+  if (S.flow && S.flow.pausedOn) delete S.flow.pausedOn;   // learning is never paused any more
   save(false);
 }
 
@@ -170,6 +171,7 @@ function mergeRemote(R){
   }
   // drop a step that is already finished on the other phone
   const f = L.flow;
+  if (f && f.pausedOn) delete f.pausedOn;
   if (f && f.kind === 'learn' && !f.relearn && learned[f.table] && learned[f.table][f.part] && !CUR) L.flow = null;
   if (f && f.kind === 'choice' && learned[f.table] && learned[f.table].p2 && !CUR) L.flow = null;
   const changed = JSON.stringify(exportState()) !== before;
@@ -554,7 +556,7 @@ function runRound(){
       done: r => {
         logAnswer('learn-' + step, t, m, false, r.given, r.ok, r.ms, sid);
         if (S.qA.length >= 20) sync();
-        if (!r.ok && !retry) return roundFailed();
+        if (!r.ok && !retry) return roundFailed(t, m, r.given);
         i++; next();
       }});
   }
@@ -567,17 +569,17 @@ function roundDone(){
   if (nx){ f.step = nx; save(); return stepIntro(); }
   completeLearn();
 }
-function roundFailed(){
+/* A mistake never pauses learning: show what went wrong, then go back and try again */
+function roundFailed(t, m, given){
   const f = S.flow, step = f.step, g = stepGroup(step);
-  const key = f.table + '|' + f.part + '|' + (g === 'r' || g === 'w' ? g : step);
-  const fl = fails(); fl[key] = (fl[key] || 0) + 1;
   f.step = BACK_STEP[step];
-  if (fl[key] >= CFG.MAXFAIL){
-    f.pausedOn = today(); save();
-    return msgScreen('Let us rest for today', 'That was tricky. Come back tomorrow and carry on from here. Your progress is saved.', 'Go home', "A.go('home')");
-  }
+  delete f.pausedOn;
   save();
-  msgScreen('Not quite', 'Let us go back one step and try again.', 'Continue', 'A.resume()');
+  const again = g === 'w' ? 'Let us start the whole table again.' : 'Let us go back one step and try again.';
+  msgScreen('Not quite',
+    `<div style="font-size:20px;margin-bottom:8px">${esc(t)} × ${esc(m)} = <b class="good">${t * m}</b></div>` +
+    `<div>You typed <b class="bad">${esc(given)}</b>.</div><div style="margin-top:8px">${again}</div>`,
+    'Continue', 'A.resume()');
 }
 function completeLearn(){
   const f = S.flow, t = f.table;
