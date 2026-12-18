@@ -399,11 +399,18 @@ A.ok = function(){
     CUR.val = ''; $('ans').textContent = ' ';
     return;
   }
-  CUR.answered = true;
+  /* one "check again" for slips in learning rounds; the right answer is not shown */
+  if (!ok && o.secondChance && !CUR.usedChance){
+    CUR.usedChance = true;
+    fb('bad', 'Check your answer');
+    CUR.val = ''; $('ans').textContent = ' ';
+    return;
+  }
+  CUR.answered = true; CUR.lastOk = ok; CUR.lastGiven = given;
   if (CUR.tm){ clearInterval(CUR.tm); CUR.tm = null; }
   fb(ok ? 'good' : 'bad', ok ? '✓ Right!' : `✗ ${o.qtext} = ${o.expected}`);
   $('okb').textContent = 'Next';
-  if (CUR.firstOk && ok){
+  if (ok && (CUR.firstOk || CUR.usedChance)){
     const tk = CUR.token;
     setTimeout(() => { if (CUR && CUR.token === tk && CUR.answered) finishAsk(); }, 550);
   }
@@ -411,7 +418,7 @@ A.ok = function(){
 function finishAsk(){
   const c = CUR; if (!c || !c.answered) return;
   CUR = null;
-  c.o.done({ok: c.firstOk, given: c.firstGiven, ms: c.firstMs});
+  c.o.done({ok: c.firstOk, given: c.firstGiven, ms: c.firstMs, finalOk: c.lastOk, finalGiven: c.lastGiven});
 }
 document.addEventListener('keydown', e => {
   if (!CUR) return;
@@ -552,11 +559,11 @@ function runRound(){
     if (i >= order.length) return roundDone();
     const m = order[i];
     ask({head: `Table ${t} · ${partLabel(f.part)}`, sub: `${STEP_LABEL[step]} · ${i + 1}/${order.length}`,
-      qtext: `${t} × ${m}`, hint: hintFn(i) ? `Look: ${t} × ${m} = ${t * m}` : '', expected: t * m, timer: true, retryOnWrong: retry,
+      qtext: `${t} × ${m}`, hint: hintFn(i) ? `Look: ${t} × ${m} = ${t * m}` : '', expected: t * m, timer: true, retryOnWrong: retry, secondChance: !retry,
       done: r => {
-        logAnswer('learn-' + step, t, m, false, r.given, r.ok, r.ms, sid);
+        logAnswer('learn-' + step, t, m, false, r.given, r.ok, r.ms, sid);   // first try is what gets recorded
         if (S.qA.length >= 20) sync();
-        if (!r.ok && !retry) return roundFailed(t, m, r.given);
+        if (!r.finalOk && !retry) return roundFailed(t, m, r.finalGiven);
         i++; next();
       }});
   }
